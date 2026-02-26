@@ -11,7 +11,28 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Fail fast if Cargo.toml and npm/package.json versions don't match the tag
+  version-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify versions match tag
+        run: |
+          TAG="${GITHUB_REF#refs/tags/v}"
+          CARGO_VER=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
+          NPM_VER=$(node -p "require('./npm/package.json').version")
+          echo "Tag: $TAG  Cargo: $CARGO_VER  npm: $NPM_VER"
+          if [ "$CARGO_VER" != "$TAG" ]; then
+            echo "::error::Cargo.toml version ($CARGO_VER) does not match tag ($TAG)"
+            exit 1
+          fi
+          if [ "$NPM_VER" != "$TAG" ]; then
+            echo "::error::npm/package.json version ($NPM_VER) does not match tag ($TAG)"
+            exit 1
+          fi
+
   build:
+    needs: version-check
     strategy:
       fail-fast: false
       matrix:
@@ -95,3 +116,17 @@ jobs:
       - run: cargo publish --locked
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  # After all builds, publish to npm
+  publish-npm:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          registry-url: https://registry.npmjs.org
+      - run: npm publish ./npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

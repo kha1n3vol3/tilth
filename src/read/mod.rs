@@ -1,5 +1,6 @@
 pub mod binary;
 pub mod generated;
+pub mod imports;
 pub mod outline;
 
 use std::fs;
@@ -12,7 +13,7 @@ use crate::error::TilthError;
 use crate::format;
 use crate::types::{estimate_tokens, FileType, Lang, ViewMode};
 
-const TOKEN_THRESHOLD: u64 = 1_500;
+pub(crate) const TOKEN_THRESHOLD: u64 = 3_500;
 const FILE_SIZE_CAP: u64 = 500_000; // 500KB
 
 /// Main entry point for read mode. Routes through the decision tree.
@@ -21,6 +22,7 @@ pub fn read_file(
     section: Option<&str>,
     full: bool,
     cache: &OutlineCache,
+    edit_mode: bool,
 ) -> Result<String, TilthError> {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
@@ -52,7 +54,7 @@ pub fn read_file(
 
     // Section param → return those lines verbatim, any size
     if let Some(range) = section {
-        return read_section(path, range);
+        return read_section(path, range, edit_mode);
     }
 
     // Empty check before mmap — mmap on 0-byte file may fail on some platforms
@@ -96,6 +98,10 @@ pub fn read_file(
     // Full mode or small file → return full content (skip smart view)
     if full || tokens <= TOKEN_THRESHOLD {
         let header = format::file_header(path, byte_len, line_count, ViewMode::Full);
+        if edit_mode {
+            let numbered = format::hashlines(&content, 1);
+            return Ok(format!("{header}\n\n{numbered}"));
+        }
         return Ok(format!("{header}\n\n{content}"));
     }
 
@@ -117,15 +123,114 @@ pub fn read_file(
     Ok(format!("{header}\n\n{outline}"))
 }
 
+/// Would this file produce an outline (rather than full content) in default read mode?
+/// Used by the MCP layer to decide whether to append related-file hints.
+pub fn would_outline(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| !m.is_dir() && estimate_tokens(m.len()) > TOKEN_THRESHOLD)
+        .unwrap_or(false)
+}
+
+/// Resolve a heading address to a line range in a markdown file.
+/// Returns `(start_line, end_line)` as 1-indexed inclusive range.
+/// Returns `None` if heading not found.
+fn resolve_heading(buf: &[u8], heading: &str) -> Option<(usize, usize)> {
+    let heading_trimmed = heading.trim_end();
+    let heading_level = heading_trimmed.chars().take_while(|&c| c == '#').count();
+
+    if heading_level == 0 {
+        return None;
+    }
+
+    // Build line offsets
+    let mut line_offsets: Vec<usize> = vec![0];
+    for pos in memchr::memchr_iter(b'\n', buf) {
+        line_offsets.push(pos + 1);
+    }
+    // Exclude phantom empty line after trailing newline (match outline's count)
+    let total_lines = if buf.last() == Some(&b'\n') {
+        line_offsets.len() - 1
+    } else {
+        line_offsets.len()
+    };
+
+    let mut in_code_block = false;
+    let mut found_line: Option<usize> = None;
+
+    // Scan for the target heading
+    for (line_idx, &offset) in line_offsets.iter().enumerate() {
+        let line_end = if line_idx + 1 < line_offsets.len() {
+            line_offsets[line_idx + 1] - 1 // exclude newline
+        } else {
+            buf.len()
+        };
+
+        if let Ok(line_str) = std::str::from_utf8(&buf[offset..line_end]) {
+            let trimmed = line_str.trim_end();
+
+            // Track code blocks
+            if trimmed.starts_with("```") {
+                in_code_block = !in_code_block;
+                continue;
+            }
+
+            // Skip headings inside code blocks
+            if in_code_block {
+                continue;
+            }
+
+            // Check if this line matches the heading
+            if trimmed == heading_trimmed {
+                found_line = Some(line_idx + 1); // 1-indexed
+                break;
+            }
+        }
+    }
+
+    let start_line = found_line?;
+
+    // Find the next heading of same or higher level
+    in_code_block = false;
+    let start_idx = start_line - 1; // convert back to 0-indexed for iteration
+
+    for (line_idx, &offset) in line_offsets.iter().enumerate().skip(start_idx + 1) {
+        let line_end = if line_idx + 1 < line_offsets.len() {
+            line_offsets[line_idx + 1] - 1
+        } else {
+            buf.len()
+        };
+
+        if let Ok(line_str) = std::str::from_utf8(&buf[offset..line_end]) {
+            let trimmed = line_str.trim_end();
+
+            if trimmed.starts_with("```") {
+                in_code_block = !in_code_block;
+                continue;
+            }
+
+            if in_code_block {
+                continue;
+            }
+
+            // Check if this is a heading
+            if trimmed.starts_with('#') {
+                let level = trimmed.chars().take_while(|&c| c == '#').count();
+                if level <= heading_level {
+                    // 0-based line_idx of next heading = 1-indexed line before it
+                    return Some((start_line, line_idx));
+                }
+            }
+        }
+    }
+
+    // No next heading found — section goes to end of file
+    Some((start_line, total_lines))
+}
+
 /// Read a specific line range from a file.
 /// Uses memchr to find the Nth newline offset and slice the mmap buffer directly
 /// instead of collecting all lines into a Vec.
-fn read_section(path: &Path, range: &str) -> Result<String, TilthError> {
-    let (start, end) = parse_range(range).ok_or_else(|| TilthError::InvalidQuery {
-        query: range.to_string(),
-        reason: "expected format: \"start-end\" (e.g. \"45-89\")".into(),
-    })?;
-
+fn read_section(path: &Path, range: &str, edit_mode: bool) -> Result<String, TilthError> {
     let file = fs::File::open(path).map_err(|e| TilthError::IoError {
         path: path.to_path_buf(),
         source: e,
@@ -135,6 +240,19 @@ fn read_section(path: &Path, range: &str) -> Result<String, TilthError> {
         source: e,
     })?;
     let buf = &mmap[..];
+
+    // Check if this is a heading-based address (markdown)
+    let (start, end) = if range.starts_with('#') {
+        resolve_heading(buf, range).ok_or_else(|| TilthError::InvalidQuery {
+            query: range.to_string(),
+            reason: "heading not found in file".into(),
+        })?
+    } else {
+        parse_range(range).ok_or_else(|| TilthError::InvalidQuery {
+            query: range.to_string(),
+            reason: "expected format: \"start-end\" (e.g. \"45-89\") or heading (e.g. \"## Architecture\")".into(),
+        })?
+    };
 
     // Find line offsets using memchr — no full-file Vec<&str> allocation
     let mut line_offsets: Vec<usize> = vec![0];
@@ -164,8 +282,12 @@ fn read_section(path: &Path, range: &str) -> Result<String, TilthError> {
     let byte_len = selected.len() as u64;
     let line_count = (e - s) as u32;
     let header = format::file_header(path, byte_len, line_count, ViewMode::Section);
-    let numbered = format::number_lines(&selected, start as u32);
-    Ok(format!("{header}\n\n{numbered}"))
+    let formatted = if edit_mode {
+        format::hashlines(&selected, start as u32)
+    } else {
+        format::number_lines(&selected, start as u32)
+    };
+    Ok(format!("{header}\n\n{formatted}"))
 }
 
 /// Parse "45-89" into (45, 89). 1-indexed.
@@ -317,5 +439,74 @@ fn mime_from_ext(path: &Path) -> &'static str {
         Some("mp3") => "audio/mpeg",
         Some("mp4") => "video/mp4",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heading_found() {
+        let input = b"# Title\nSome content\n## Section\nSection content\n";
+        let result = resolve_heading(input, "## Section");
+
+        assert_eq!(result, Some((3, 4)));
+    }
+
+    #[test]
+    fn heading_not_found() {
+        let input = b"# Title\nContent\n";
+        let result = resolve_heading(input, "## Missing");
+
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn heading_in_code_block() {
+        let input = b"# Real\n```\n## Fake\n```\n";
+        let result = resolve_heading(input, "## Fake");
+
+        // Heading inside code block should be skipped
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn duplicate_headings() {
+        let input = b"## First\ntext\n## First\ntext\n";
+        let result = resolve_heading(input, "## First");
+
+        // Should return the first occurrence
+        assert_eq!(result, Some((1, 2)));
+    }
+
+    #[test]
+    fn last_heading_to_eof() {
+        let input = b"# Start\ntext\n## End\nfinal line\n";
+        let result = resolve_heading(input, "## End");
+
+        // Last heading should extend to total_lines (4)
+        assert_eq!(result, Some((3, 4)));
+    }
+
+    #[test]
+    fn nested_sections() {
+        let input = b"## A\ncontent\n### B\nmore\n## C\ntext\n";
+        let result = resolve_heading(input, "## A");
+
+        // ## A should include ### B, ending when ## C starts (line 5)
+        // So range is [1, 4]
+        assert_eq!(result, Some((1, 4)));
+    }
+
+    #[test]
+    fn no_hashes() {
+        let input = b"# Heading\ntext\n";
+
+        // Empty string
+        assert_eq!(resolve_heading(input, ""), None);
+
+        // String without hashes
+        assert_eq!(resolve_heading(input, "hello"), None);
     }
 }

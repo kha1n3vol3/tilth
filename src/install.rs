@@ -20,15 +20,45 @@ const SUPPORTED_HOSTS: &[&str] = &[
 ];
 
 /// The tilth server entry injected into each host config.
-fn tilth_server_entry() -> Value {
-    json!({
-        "command": "tilth",
-        "args": ["--mcp"]
-    })
+///
+/// Detects how tilth was installed and picks the right command:
+/// - npm/npx install: `"command": "npx"` with `["tilth", "--mcp"]` args
+///   (bare `tilth` may not be in PATH; npx temp dirs are ephemeral)
+/// - cargo install: absolute exe path (doesn't depend on PATH)
+fn tilth_server_entry(edit: bool) -> Value {
+    let mut mcp_args: Vec<String> = vec!["--mcp".into()];
+    if edit {
+        mcp_args.push("--edit".into());
+    }
+
+    // Detect npm/npx install by checking if our exe lives inside node_modules.
+    let via_npm = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.contains("node_modules")))
+        .unwrap_or(false);
+
+    if via_npm {
+        let mut args = vec!["tilth".to_string()];
+        args.extend(mcp_args);
+        json!({
+            "command": "npx",
+            "args": args
+        })
+    } else {
+        // Use absolute path — more robust than bare "tilth" which depends on PATH.
+        let command = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(String::from))
+            .unwrap_or_else(|| "tilth".into());
+        json!({
+            "command": command,
+            "args": mcp_args
+        })
+    }
 }
 
 /// Write MCP config for the given host, preserving existing config.
-pub fn run(host: &str) -> Result<(), String> {
+pub fn run(host: &str, edit: bool) -> Result<(), String> {
     let host_info = resolve_host(host)?;
 
     let mut config: Value = if host_info.path.exists() {
@@ -50,7 +80,7 @@ pub fn run(host: &str) -> Result<(), String> {
         .or_insert(json!({}))
         .as_object_mut()
         .ok_or_else(|| format!("{servers_key} is not a JSON object"))?
-        .insert("tilth".into(), tilth_server_entry());
+        .insert("tilth".into(), tilth_server_entry(edit));
 
     if let Some(parent) = host_info.path.parent() {
         fs::create_dir_all(parent)
@@ -62,7 +92,11 @@ pub fn run(host: &str) -> Result<(), String> {
     fs::write(&host_info.path, &out)
         .map_err(|e| format!("failed to write {}: {e}", host_info.path.display()))?;
 
-    eprintln!("✓ tilth added to {}", host_info.path.display());
+    if edit {
+        eprintln!("✓ tilth (edit mode) added to {}", host_info.path.display());
+    } else {
+        eprintln!("✓ tilth added to {}", host_info.path.display());
+    }
     if let Some(note) = host_info.note {
         eprintln!("  {note}");
     }
