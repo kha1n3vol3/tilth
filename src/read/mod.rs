@@ -13,7 +13,7 @@ use crate::error::TilthError;
 use crate::format;
 use crate::types::{estimate_tokens, FileType, Lang, ViewMode};
 
-pub(crate) const TOKEN_THRESHOLD: u64 = 3_500;
+pub(crate) const TOKEN_THRESHOLD: u64 = 6_000;
 const FILE_SIZE_CAP: u64 = 500_000; // 500KB
 
 /// Main entry point for read mode. Routes through the decision tree.
@@ -346,6 +346,7 @@ pub fn detect_file_type(path: &Path) -> FileType {
         Some("rs") => FileType::Code(Lang::Rust),
         Some("go") => FileType::Code(Lang::Go),
         Some("java") => FileType::Code(Lang::Java),
+        Some("scala" | "sc") => FileType::Code(Lang::Scala),
         Some("c" | "h") => FileType::Code(Lang::C),
         Some("cpp" | "hpp" | "cc" | "cxx") => FileType::Code(Lang::Cpp),
         Some("rb") => FileType::Code(Lang::Ruby),
