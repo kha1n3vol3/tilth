@@ -38,7 +38,9 @@ pub fn outline_language(lang: Lang) -> Option<tree_sitter::Language> {
         Lang::Cpp => tree_sitter_cpp::LANGUAGE,
         Lang::Ruby => tree_sitter_ruby::LANGUAGE,
         // Languages without shipped grammars — fall back
-        Lang::Swift | Lang::Kotlin | Lang::CSharp | Lang::Dockerfile | Lang::Make => {
+        Lang::CSharp => tree_sitter_c_sharp::LANGUAGE,
+        Lang::Swift => tree_sitter_swift::LANGUAGE,
+        Lang::Kotlin | Lang::Dockerfile | Lang::Make => {
             return None;
         }
     };
@@ -80,10 +82,21 @@ fn node_to_entry(
         | "function_definition"
         | "function_item"
         | "method_definition"
-        | "method_declaration" => {
+        | "method_declaration"
+        | "constructor_declaration"
+        | "init_declaration"
+        | "deinit_declaration"
+        | "protocol_function_declaration" => {
             let name = find_child_text(node, "name", lines)
                 .or_else(|| find_child_text(node, "identifier", lines))
-                .unwrap_or_else(|| "<anonymous>".into());
+                .unwrap_or_else(|| {
+                    // Swift deinit has no name field — use the node kind as name
+                    if kind_str == "deinit_declaration" {
+                        "deinit".into()
+                    } else {
+                        "<anonymous>".into()
+                    }
+                });
             let sig = extract_signature(node, lines);
             (OutlineKind::Function, name, Some(sig))
         }
@@ -101,11 +114,15 @@ fn node_to_entry(
         }
 
         // Interfaces & traits
-        "interface_declaration" | "type_alias_declaration" | "trait_item" | "trait_definition" => {
+        "interface_declaration"
+        | "type_alias_declaration"
+        | "trait_item"
+        | "trait_definition"
+        | "protocol_declaration" => {
             let name = find_child_text(node, "name", lines).unwrap_or_else(|| "<anonymous>".into());
             (OutlineKind::Interface, name, None)
         }
-        "type_item" | "type_definition" => {
+        "type_item" | "type_definition" | "typealias_declaration" => {
             let name = find_child_text(node, "name", lines).unwrap_or_else(|| "<anonymous>".into());
             (OutlineKind::TypeAlias, name, None)
         }
@@ -144,8 +161,16 @@ fn node_to_entry(
             (OutlineKind::Variable, name, None)
         }
 
+        // Properties (C#, Swift)
+        "property_declaration" | "protocol_property_declaration" => {
+            let name = find_child_text(node, "name", lines).unwrap_or_else(|| "<property>".into());
+            let sig = extract_signature(node, lines);
+            (OutlineKind::Property, name, Some(sig))
+        }
+
         // Imports — collect as a group
-        "import_statement" | "import_declaration" | "use_declaration" | "use_item" => {
+        "import_statement" | "import_declaration" | "use_declaration" | "use_item"
+        | "using_directive" => {
             let text = node_text(node, lines);
             (OutlineKind::Import, text, None)
         }
@@ -157,7 +182,7 @@ fn node_to_entry(
         }
 
         // Module declarations
-        "mod_item" | "module" => {
+        "mod_item" | "module" | "namespace_declaration" | "file_scoped_namespace_declaration" => {
             let name = find_child_text(node, "name", lines).unwrap_or_else(|| "<module>".into());
             (OutlineKind::Module, name, None)
         }
@@ -166,12 +191,19 @@ fn node_to_entry(
     };
 
     // Collect children for classes, impls, modules, traits/interfaces
+    let is_namespace = matches!(
+        kind_str,
+        "namespace_declaration" | "file_scoped_namespace_declaration"
+    );
     let children = if matches!(
         kind,
         OutlineKind::Class | OutlineKind::Struct | OutlineKind::Module | OutlineKind::Interface
     ) && depth < 1
     {
-        collect_children(node, lines, lang, depth + 1)
+        // Namespaces are transparent wrappers — don't consume a depth level,
+        // so classes inside namespaces still collect their methods.
+        let child_depth = if is_namespace { depth } else { depth + 1 };
+        collect_children(node, lines, lang, child_depth)
     } else {
         Vec::new()
     };
@@ -200,10 +232,11 @@ fn collect_children(
     let mut children = Vec::new();
     let mut cursor = node.walk();
 
-    // Look for a body node first
-    let body = node
-        .children(&mut cursor)
-        .find(|c| c.kind().contains("body") || c.kind().contains("block"));
+    // Look for a body node first (C# uses `declaration_list` instead of `*_body`/`*_block`)
+    let body = node.children(&mut cursor).find(|c| {
+        let k = c.kind();
+        k.contains("body") || k.contains("block") || k == "declaration_list"
+    });
 
     let parent = body.unwrap_or(node);
     let mut cursor2 = parent.walk();
@@ -328,6 +361,8 @@ fn format_entries(
 ) -> String {
     let mut out = Vec::new();
     let mut import_groups: Vec<&str> = Vec::new();
+    // Track the start line of the first import in the current group.
+    let mut import_group_start: u32 = 1;
 
     for entry in entries {
         if out.len() >= max_lines {
@@ -336,31 +371,51 @@ fn format_entries(
 
         match entry.kind {
             OutlineKind::Import => {
+                if import_groups.is_empty() {
+                    import_group_start = entry.start_line;
+                }
                 import_groups.push(&entry.name);
                 continue;
             }
             _ => {
                 // Flush any accumulated imports
                 if !import_groups.is_empty() {
-                    out.push(format_imports(&import_groups, entries.first()));
+                    out.push(format_imports(&import_groups, import_group_start));
                     import_groups.clear();
                 }
             }
         }
 
-        out.push(format_entry(entry, 0, lang));
-
-        for child in &entry.children {
-            if out.len() >= max_lines {
-                break;
+        // Flatten namespace modules — hoist their children to top level
+        // so classes inside namespaces show their methods at indent 1.
+        if entry.kind == OutlineKind::Module && !entry.children.is_empty() {
+            out.push(format_entry(entry, 0, lang));
+            for child in &entry.children {
+                if out.len() >= max_lines {
+                    break;
+                }
+                out.push(format_entry(child, 1, lang));
+                for grandchild in &child.children {
+                    if out.len() >= max_lines {
+                        break;
+                    }
+                    out.push(format_entry(grandchild, 2, lang));
+                }
             }
-            out.push(format_entry(child, 1, lang));
+        } else {
+            out.push(format_entry(entry, 0, lang));
+            for child in &entry.children {
+                if out.len() >= max_lines {
+                    break;
+                }
+                out.push(format_entry(child, 1, lang));
+            }
         }
     }
 
     // Flush trailing imports
     if !import_groups.is_empty() {
-        out.push(format_imports(&import_groups, entries.first()));
+        out.push(format_imports(&import_groups, import_group_start));
     }
 
     out.join("\n")
@@ -368,8 +423,7 @@ fn format_entries(
 
 /// Format a collapsed import summary grouped by source with counts.
 /// Spec format: `imports: react(4), express(2), @/lib(3)`
-fn format_imports(imports: &[&str], first_entry: Option<&OutlineEntry>) -> String {
-    let start = first_entry.map_or(1, |e| e.start_line);
+fn format_imports(imports: &[&str], start: u32) -> String {
     let count = imports.len();
 
     // Extract source modules and count occurrences
@@ -477,7 +531,6 @@ fn format_entry(entry: &OutlineEntry, indent: usize, lang: Lang) -> String {
                 "fn"
             }
         }
-        OutlineKind::Method => "method",
         OutlineKind::Class => "class",
         OutlineKind::Struct => "struct",
         OutlineKind::Interface => {
